@@ -1,0 +1,94 @@
+name: Build CourtFrame APK
+
+on:
+  push:
+    paths:
+      - '**.zip'
+      - '.github/workflows/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Find and unzip the newest project zip
+        run: |
+          ZIP=$(git log -1 --name-only --pretty=format: -- '*.zip' | grep -i '\.zip$' | head -n 1)
+          if [ -z "$ZIP" ] || [ ! -f "$ZIP" ]; then ZIP=$(ls *.zip | sort | tail -n 1); fi
+          echo "Using $ZIP"
+          rm -rf build_src && mkdir build_src
+          unzip -q "$ZIP" -d build_src
+          SETTINGS=$(find build_src -name settings.gradle.kts | head -n 1)
+          PROJ=$(dirname "$SETTINGS")
+          echo "Project folder: $PROJ"
+          echo "PROJ=$PROJ" >> "$GITHUB_ENV"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Download the player-detection model
+        run: |
+          A="$PROJ/app/src/main/assets"
+          mkdir -p "$A"
+          B=https://storage.googleapis.com/mediapipe-models/object_detector
+          curl -fL --retry 3 -o "$A/efficientdet_lite2.tflite" "$B/efficientdet_lite2/float16/latest/efficientdet_lite2.tflite" \
+          || curl -fL --retry 3 -o "$A/efficientdet_lite2.tflite" "$B/efficientdet_lite2/float16/1/efficientdet_lite2.tflite" \
+          || { rm -f "$A/efficientdet_lite2.tflite"; curl -fL --retry 3 -o "$A/efficientdet_lite0.tflite" "$B/efficientdet_lite0/int8/latest/efficientdet_lite0.tflite"; }
+          ls -la "$A"
+
+      - name: Create permanent signing key (first run only)
+        run: |
+          if [ ! -f signing/release.keystore ]; then
+            mkdir -p signing
+            keytool -genkeypair -v -keystore signing/release.keystore \
+              -storepass courtframe123 -keypass courtframe123 -alias courtframe \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=CourtFrame, O=Steve, C=ID"
+            git config user.name "github-actions"
+            git config user.email "github-actions@users.noreply.github.com"
+            git add signing/release.keystore
+            git commit -m "Add permanent signing key [skip ci]"
+            git push
+          fi
+
+      - name: Build signed APK
+        env:
+          KEYSTORE_FILE: ${{ github.workspace }}/signing/release.keystore
+          KEYSTORE_PASSWORD: courtframe123
+          KEY_ALIAS: courtframe
+          KEY_PASSWORD: courtframe123
+          VERSION_CODE: ${{ github.run_number }}
+        run: |
+          cd "$PROJ"
+          gradle assembleRelease --no-daemon --stacktrace
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cp app/build/outputs/apk/release/*.apk "$GITHUB_WORKSPACE/out/CourtFrame-${{ github.run_number }}.apk"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: CourtFrame-apk
+          path: out/*.apk
+
+      - name: Publish as a release (easy download on your phone)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: CourtFrame build ${{ github.run_number }}
+          files: out/*.apk
